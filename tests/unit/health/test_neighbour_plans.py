@@ -121,29 +121,3 @@ def test_a_file_whose_detector_fails_keeps_its_plans_and_is_judged_again(
     assert report.usage.graph_reads == dict.fromkeys(["a.py", "b.py", "c.py"], "unread")
     kinds = {k.refactoring_type: k.file_paths for k in report.neighbour_plans}
     assert kinds["split_file"] == []
-
-
-def test_the_cycle_plan_of_unedited_files_reads_their_comments(tmp_path: Path) -> None:
-    sources = {
-        "A.java": "package p;\nimport p.B;\nclass A { B b; }\n",
-        "B.java": "package p;\nimport p.A;\n/** See {@link A}. */\nclass B {}\n",
-        "C.java": "package p;\nclass C {}\n",
-    }
-    graph = nx.DiGraph()
-    for name, text in sources.items():
-        (tmp_path / name).write_text(text, encoding="utf-8")
-        graph.add_node(name, node_type="file", language="java")
-    graph.add_edge("A.java", "B.java", edge_type="imports", imported_names=["B"])
-    graph.add_edge("B.java", "A.java", edge_type="imports", imported_names=["A"])
-    parser = ASTParser()
-    parsed = [
-        parser.parse_file(fi, Path(fi.abs_path).read_bytes())
-        for fi in FileTraverser(tmp_path).traverse()
-    ]
-    analyzer = HealthAnalyzer(graph, git_meta_map={}, parsed_files=parsed, repo_root=tmp_path)
-    idle = {name: StoredFile(False) for name in ("A.java", "B.java")}
-    report = analyzer.analyze(None, changed_files={"C.java"}, stored=StoredSignals(idle))
-
-    [plan] = [p for k in report.neighbour_plans if k.refactoring_type == "break_cycle" for p in k.plans]
-    assert [(e["from"], e["to"]) for e in plan.plan["cut_edges"]] == [("B.java", "A.java")]
-    assert "equal_cuts" not in plan.plan

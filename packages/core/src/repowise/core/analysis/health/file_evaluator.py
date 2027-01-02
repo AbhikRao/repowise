@@ -366,7 +366,6 @@ class FileEvaluator:
                 nloc=0,
                 graph=self.analyzer.graph,
                 file_scc=members,
-                read_lines=self.analyzer._repo_lines,
             ),
             only=(CYCLE_PLANS,),
             disabled=self.run.disabled_refactorings,

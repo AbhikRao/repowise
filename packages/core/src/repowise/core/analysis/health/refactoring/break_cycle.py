@@ -17,9 +17,8 @@ is deterministic (sorted tie-breaks) and near-optimal on the small, dense
 components real import cycles form. Where one link is enough, the one that
 imports the fewest names is taken, and any other as light is named beside it.
 
-Two links are not alike in what a cut costs. A file that extends or implements
-a class of the other cannot have that dependency inverted, so the link is never
-named; a JVM import that only a doc comment reads is the cheapest of all.
+A file that extends or implements a class of the other cannot have that
+dependency inverted, so such a link is never named.
 
 A cycle spans files, so — like Extract Helper — the suggestion is emitted
 only from the **canonical anchor** (the lexicographically smallest member),
@@ -28,8 +27,6 @@ so one cycle yields one suggestion, not one per file.
 
 from __future__ import annotations
 
-import re
-from collections.abc import Callable
 from typing import Any
 
 from ....ingestion.cycles import between_folders, cycle_edges
@@ -51,14 +48,6 @@ _MAX_NAMES_SHOWN = 3
 # Other links as light as the one named: a hint, not the whole ring.
 _MAX_EQUAL_CUTS = 3
 _INSIDE_LABEL = "inside one folder"
-
-# Languages whose doc comments need a real import to name a type.
-_DOC_IMPORT_SUFFIXES = (".java", ".kt", ".kts")
-# A string is matched first, so a ``//`` inside one does not start a comment.
-_STRING_OR_COMMENT = re.compile(r'''("(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*')|//[^\n]*|/\*.*?\*/''', re.S)
-
-#: The weight of a link only a comment reads; no other link weighs nothing.
-_DOC_ONLY = (False, 0)
 
 #: The kind of plan made from the repository's import cycles.
 CYCLE_PLANS = "break_cycle"
@@ -172,46 +161,13 @@ def _inherits(graph: Any, u: str, v: str) -> bool:
     )
 
 
-def _doc_only(
-    graph: Any, u: str, v: str, read_lines: Callable[[str], list[str] | None] | None
-) -> bool:
-    """True if *u* reads what it imports from *v* in its comments alone."""
-    names = [n for n in graph[u][v].get("imported_names") or () if n != "*"]
-    if not names or read_lines is None or not u.endswith(_DOC_IMPORT_SUFFIXES):
-        return False
-    lines = read_lines(u)
-    if not lines:
-        return False
-    code = _STRING_OR_COMMENT.sub(lambda m: m.group(1) or " ", "\n".join(lines))
-    imports, used = [], []
-    for line in code.split("\n"):
-        # ``import a.A; class B { A a; }``: what follows the semicolon is code.
-        while line.lstrip().startswith("import "):
-            head, _, line = line.partition(";")
-            imports.append(head)
-        used.append(line)
-    # Kotlin's ``import a.B as C``: the code reads the alias.
-    for name in list(names):
-        names += re.findall(rf"\b{re.escape(name)}\s+as\s+(\w+)", "\n".join(imports))
-    body = "\n".join(used)
-    return not any(re.search(rf"\b{re.escape(n)}\b", body) for n in names)
-
-
 def _weights(
-    ctx: RefactoringContext, edges: list[tuple[str, str]]
+    graph: Any, edges: list[tuple[str, str]]
 ) -> dict[tuple[str, str], tuple[bool, int]]:
     """What each link that may be cut costs: the names it imports, a whole module
     coming last. A link that carries inheritance may not be cut and has no weight."""
-    weights = {}
-    for u, v in edges:
-        if _inherits(ctx.graph, u, v):
-            continue
-        if _doc_only(ctx.graph, u, v, ctx.read_lines):
-            weights[(u, v)] = _DOC_ONLY
-        else:
-            names = _names(ctx.graph, u, v)
-            weights[(u, v)] = (not names, len(names))
-    return weights
+    names = {e: _names(graph, *e) for e in edges if not _inherits(graph, *e)}
+    return {e: (not found, len(found)) for e, found in names.items()}
 
 
 def _lightest_cuts(
@@ -276,12 +232,12 @@ class BreakCycleDetector(RefactoringDetector):
         edges = cycle_edges(ctx.graph, members)
         if not edges:
             return []
-        weights = _weights(ctx, edges)
+        weights = _weights(ctx.graph, edges)
         lightest = _lightest_cuts(members, edges, weights)
         cut = lightest[:1]
         if not cut:
             cut = _greedy_mfas(members, edges)
-            if _DOC_ONLY in weights.values() or any(e not in weights for e in cut):
+            if any(e not in weights for e in cut):
                 cut = _cut_around(members, edges, weights)
         if not cut or len(cut) > _MAX_CUT_EDGES:
             return []
