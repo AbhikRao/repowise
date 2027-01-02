@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-import contextlib
 import os
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from repowise.cli._helpers.paths import ensure_repowise_dir
 from repowise.cli.errors import reasoned_error
@@ -16,6 +15,9 @@ from repowise.core.reasoning import (
     resolve_reasoning as resolve_core_reasoning,
 )
 from repowise.core.repo_config import RepoConfigError, load_repo_config
+
+if TYPE_CHECKING:
+    from repowise.core.workspace.config import WorkspaceConfig
 
 # Suppresses mirroring the provider key into `.repowise/.env`. The env
 # spelling of `init --no-save-key`, mirroring REPOWISE_SKIP_EDITOR_SETUP: CI
@@ -66,6 +68,20 @@ def load_config_for_write(repo_path: Path) -> dict[str, Any]:
             f"{exc}. Nothing was saved, so the file keeps what it has. "
             "Fix it, then run this again.",
             reason="config_unreadable",
+        ) from exc
+
+
+def load_workspace_config(ws_root: Path) -> WorkspaceConfig:
+    """The workspace's config. A file that does not parse stops the command and is named."""
+    import yaml
+
+    from repowise.core.workspace.config import WorkspaceConfig
+
+    try:
+        return WorkspaceConfig.load(ws_root)
+    except yaml.YAMLError as exc:
+        raise reasoned_error(
+            str(exc), reason="config_unreadable", next_step="fix the file, then run this again"
         ) from exc
 
 
@@ -225,7 +241,6 @@ def save_config(
         existing["reasoning"] = resolve_reasoning(reasoning)
 
     save_repo_config(repo_path, existing)
-    _trust_configured_base_url(repo_path, existing, provider)
     if existing.get("provider") and existing.get("provider") != stored_before:
         from repowise.cli.platform.telemetry import record_provider_configured
 
@@ -245,28 +260,6 @@ def save_model_choice(repo_path: Path, provider: str, model: str) -> None:
 
     config = load_config_for_write(repo_path)
     save_repo_config(repo_path, record_index_selection(config, repo_path, provider, model))
-
-
-def _trust_configured_base_url(repo_path: Path, config: dict[str, Any], provider: str) -> None:
-    """Record ``<provider>.base_url`` as confirmed: this init run chose to use it.
-
-    A config.yaml base URL only receives a key from outside the repo's own
-    ``.env`` once the user confirmed it on this machine; running ``init``
-    with it in place is that confirmation. An invalid URL is left unconfirmed,
-    and resolution reports it.
-    """
-    from repowise.core.providers.llm.resolve import trust_base_url, validate_base_url
-
-    section = config.get(provider)
-    if not isinstance(section, dict):
-        return
-    try:
-        url = validate_base_url(section.get("base_url"))
-    except ValueError:
-        return
-    if url:
-        with contextlib.suppress(OSError):
-            trust_base_url(repo_path, url)
 
 
 def save_config_partial(

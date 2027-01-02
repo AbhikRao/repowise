@@ -215,7 +215,7 @@ A repo links to another when a manifest points into it by path, or names a packa
 
 ### Co-change detection
 
-Files in different repos link when the same author changes both within 24 hours, in at least two separate sessions. Use it to find dependencies no code shows. It is a hint, never counted as a call.
+Files in different repos link when the same author changes both within 24 hours, in at least two separate sessions. Pairs with the most shared sessions come first, and pairs with a test or a doc after the rest. At most 50 are kept for two repos and 200 in all, and the page says how many were left out. Use it to find dependencies no code shows. It is a hint, never counted as a call.
 
 ### External systems
 
@@ -351,8 +351,8 @@ The Conformance page shows the same as a matrix of services, and lists the rules
 | Figure | Meaning |
 |---|---|
 | Architecture score | 1 to 10, higher is better. It falls with the three figures below and with broken rules |
-| Propagation cost | The share of other services the average service reaches. Lower is better |
-| Cyclic core | The largest group of services that depend on each other in a circle |
+| Propagation cost | The share of other services the average service reaches. Lower is better. The page calls it the reach of a change |
+| Cyclic core | The largest group of services that depend on each other in a circle. The page calls it the largest circular group |
 | Cycles | How many circles there are |
 | Role | **Core**: in the cyclic core. **Shared**: many depend on it. **Control**: it depends on many. **Peripheral**: few links either way |
 
@@ -378,6 +378,20 @@ Run `init .` in the workspace folder and the others from anywhere inside it. Eve
 | `repowise workspace check` | [Rules, cycles and breaking changes](#check-in-ci) |
 | `repowise workspace metrics` | [Architecture metrics](#architecture-metrics) |
 | `repowise workspace impacted-tests <repo:path>` | [Tests to run in other repos](#cross-repo-test-impact) |
+
+### Repos outside the workspace folder
+
+`repowise workspace add ../sibling` adds and indexes a repo that is not under the workspace folder. Every later update covers it.
+
+The config alone does not start an index there. On another machine, such as a teammate's, a listed repo outside the folder is skipped until it has an index, with one line that names the command:
+
+```
+Skipped sibling: /home/me/sibling is outside the workspace folder and has no index. To include it, run: repowise init /home/me/sibling
+```
+
+Run that once. Until then the other repos update as usual, and the entry stays in the config. The same line appears in `workspace list`, `status` and `doctor`. A link inside the folder that leads out of it counts as outside.
+
+A folder that is a bare git repository is skipped too. List a clone that has its files checked out, or a worktree.
 
 ## Keep it up to date
 

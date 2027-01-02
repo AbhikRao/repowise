@@ -565,7 +565,9 @@ def test_a_nested_data_manifest_stays_build_config(path) -> None:
     assert full_run_reason(path, project_dirs=_PROJECT) is not None
 
 
-@pytest.mark.parametrize("path", ["pytest.toml", ".pytest.toml", "libs/new/pytest.toml"])
+@pytest.mark.parametrize(
+    "path", ["pytest.toml", ".pytest.toml", "libs/new/pytest.toml", ".pytest.ini"]
+)
 def test_a_pytest_toml_config_is_build_config(path) -> None:
     # pytest 9 reads its test roots from these, as from pytest.ini.
     assert full_run_reason(path, project_dirs=_PROJECT) == BUILD_CONFIG_REASON
@@ -1550,7 +1552,7 @@ def test_checkout_tcl_tests_are_detected_from_contents() -> None:
 def test_conftest_import_check_recognizes_indexed_tcl_tests() -> None:
     from repowise.core.analysis.conftest_routes import _add_import_check, _Scope
 
-    scope = _Scope([], {}, ["tests/a.test", "tests/b.test"], True)
+    scope = _Scope({}, {}, ["tests/a.test", "tests/b.test"], True)
     chosen: dict[str, str] = {}
     assert _add_import_check("tests/conftest.py", chosen, scope) == "tests/a.test"
     assert _add_import_check("tests/conftest.py", chosen, scope) is None

@@ -5,6 +5,7 @@ from __future__ import annotations
 import pytest
 from starlette.requests import Request
 
+from repowise.core.paste import paste_word
 from repowise.server.mcp_server._tool_selection import (
     describe_tool_surface,
     set_tool_override,
@@ -104,6 +105,32 @@ async def test_router_get_and_patch(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("tools", ["get_anwser", ["core", "+no_such_tool"], ["get_answer", "x" * 500]])
+async def test_router_patch_saves_known_tool_names_only(tmp_path, monkeypatch, tools):
+    from fastapi import HTTPException
+
+    from repowise.server.routers import mcp as mcp_router
+    from repowise.server.schemas import UpdateMcpToolsRequest
+
+    (tmp_path / ".repowise").mkdir()
+    set_tool_override(str(tmp_path), ["core"])
+
+    async def fake_repo_path(_request, _repo_id):
+        return str(tmp_path)
+
+    monkeypatch.setattr(mcp_router, "_repo_path_for", fake_repo_path)
+
+    with pytest.raises(HTTPException) as exc:
+        await mcp_router.update_tool_surface(
+            body=UpdateMcpToolsRequest(repo_id="r1", tools=tools),
+            request=Request({"type": "http"}),
+        )
+    assert exc.value.status_code == 400
+    assert "unknown tool" in exc.value.detail
+    assert describe_tool_surface(str(tmp_path))["override"] == ["core"]
+
+
+@pytest.mark.asyncio
 async def test_router_patch_routes_body_repo_id_to_workspace_database(tmp_path, session_factory):
     """A body-only repo ID must select that repo's workspace database."""
     from fastapi import FastAPI
@@ -184,7 +211,7 @@ def test_surface_command_reproduces_the_override(tmp_path):
 
     set_tool_override(str(tmp_path), ["core", "+get_health"])
     assert describe_tool_surface(str(tmp_path))["command"] == (
-        "repowise config set mcp.tools core,+get_health"
+        f"repowise config set mcp.tools {paste_word('core,+get_health')}"
     )
 
     # A value starting with "-" would read as an option without the separator.

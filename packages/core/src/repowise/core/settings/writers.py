@@ -23,6 +23,7 @@ from typing import Any
 
 import yaml  # type: ignore[import-untyped]
 
+from repowise.core.config_text import load_yaml
 from repowise.core.settings import registry
 from repowise.core.settings.model import Resolved, Setting, SettingError, Source
 from repowise.core.settings.plugins import is_plugin_secret, set_secret_command
@@ -37,6 +38,7 @@ __all__ = [
     "read_config",
     "reset_value",
     "set_value",
+    "unchanged",
     "write_file_value",
 ]
 
@@ -160,7 +162,7 @@ def parse_text(setting: Setting, text: str) -> Any:
     if setting.type == "list" and not text.lstrip().startswith("["):
         return [item.strip() for item in text.split(",") if item.strip()]
     try:
-        return yaml.safe_load(text)
+        return load_yaml(text, f"the value of {setting.key}")
     except yaml.YAMLError:
         return text
 
@@ -258,6 +260,15 @@ def reset_value(root: Path | str, key: str) -> Change:
     setting = registry.get(key)
     _refuse_unwritable(setting)
     return _write(Path(root), setting, None)
+
+
+def unchanged(root: Path | str, key: str) -> Change:
+    """The report of a ``set`` that had nothing to write."""
+    setting = registry.get(key)
+    config = read_config(root, setting)
+    written = lookup(config, key)
+    now = _unraised(setting, config, written)
+    return Change(Moved(setting, now, now, written, written))
 
 
 def write_file_value(root: Path | str, key: str, value: Any) -> None:

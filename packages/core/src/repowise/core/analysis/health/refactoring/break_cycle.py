@@ -57,6 +57,9 @@ _DOC_IMPORT_SUFFIXES = (".java", ".kt", ".kts")
 # A string is matched first, so a ``//`` inside one does not start a comment.
 _STRING_OR_COMMENT = re.compile(r'''("(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*')|//[^\n]*|/\*.*?\*/''', re.S)
 
+#: The kind of plan made from the repository's import cycles.
+CYCLE_PLANS = "break_cycle"
+
 
 def _greedy_mfas(members: tuple[str, ...], edges: list[tuple[str, str]]) -> list[tuple[str, str]]:
     """Approximate the minimum feedback arc set with the greedy ordering heuristic.
@@ -233,7 +236,7 @@ def _cut_around(
 
 @register
 class BreakCycleDetector(RefactoringDetector):
-    name = "break_cycle"
+    name = CYCLE_PLANS
 
     def detect(self, ctx: RefactoringContext) -> list[RefactoringSuggestion]:
         members = ctx.file_scc

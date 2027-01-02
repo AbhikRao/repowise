@@ -320,7 +320,11 @@ def health_command(
         recommendations = _load_recommendations(repo_path, suggestions, metrics_sorted, findings)
         _render_refactoring_targets(metrics_sorted, findings, recommendations, fmt=fmt)
     elif badge_view:
-        _render_badge(report.kpis.get("average_health"), report.kpis.get("analysed_share"))
+        _render_badge(
+            report.kpis.get("average_health"),
+            report.kpis.get("analysed_share"),
+            fmt=fmt,
+        )
     elif fmt == "json":
         _render_json(repo_path, report, metrics_sorted, scored, opts)
     elif fmt == "md":
@@ -959,6 +963,8 @@ def _recompute_report(
     report = analyzer.analyze(
         analyzer_config(repo_path, [pf.file_info.path for pf in parsed_files])
     )
+    if report.clone_note:
+        (status or console).print(f"[yellow]{report.clone_note}[/yellow]")
     if persist and own_index:
         _persist_health(repo_path, report=report)
     hotspots = {p for p, m in git_meta_map.items() if m.get("is_hotspot")}

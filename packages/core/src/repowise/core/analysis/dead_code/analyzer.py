@@ -14,7 +14,7 @@ from __future__ import annotations
 import fnmatch
 import re
 from collections import Counter
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from collections.abc import Set as AbstractSet
 from datetime import UTC, datetime
 from pathlib import Path
@@ -29,14 +29,17 @@ from ...ingestion.languages.text_loads import PAGE_SUFFIXES
 from ...ingestion.models import REACHABILITY_USE_EDGE_TYPES
 from ...ingestion.open_calls import OpenCalls
 from ...ingestion.symbol_identity import base_symbol_id, overload_sets
-from ...ingestion.traverser import TEMPLATE_REASON
+from ...ingestion.traverser import CYTHON_EXTENSIONS, TEMPLATE_REASON
 from ...one_file import only_this_file
 from ..published_packages import PUBLISHED_ROOTS
 from .apex_reachability import ApexLiveness, settle_apex_findings
 from .c_name_uses import (
     DEFINITION_HEADER_LINES,
     DeclarationSites,
+    declared_names,
+    doubt_macro_built_names,
     drop_preprocessed_named_elsewhere,
+    is_preprocessed,
 )
 from .constants import (
     _DEFAULT_DYNAMIC_PATTERNS,
@@ -59,6 +62,7 @@ from .decorator_rules import (  # noqa: F401  (moved rules re-exported)
     _is_framework_registered,
     _is_receiver_registration,
     _is_symbol_deprecated,
+    doubt_marked,
 )
 from .deletion_gate import apply_deletion_gate
 from .dynamic_markers import (
@@ -76,40 +80,43 @@ from .file_reachability import (
     build_package_file_map,
 )
 from .finding_helpers import (  # noqa: F401  (moved helpers re-exported)
-    _LINES_UNKNOWN,
     _csharp_exports,
     _is_synthetic_node,
     _names_by_file,
     _one_per_place,
     _symbol_span,
+    doubt_files,
+    doubt_uncompiled,
 )
 from .go_name_uses import drop_go_package_uses
 from .godot_scripts import computed_loads
 from .jvm_reflections import drop_reflections_findings
 from .kotlin_multiplatform import settle_platform_declarations
 from .load_time_calls import mark_load_time_calls
+from .mentions import Mentions, searchable_token, split_words
 from .meta_annotations import MetaAnnotations
 from .models import DeadCodeFindingData, DeadCodeKind, DeadCodeReport
 from .module_strings import drop_named_modules
 from .name_occurrences import (
-    IDENTIFIER_RE,
-    JS_IDENTIFIER_RE,
     clamp_named_types,
-    clamp_path_mentions,
     clamp_unverified_absence,
     demote_exports_used_in_own_code,
     demote_used_in_own_file,
     drop_bare_name_uses,
     drop_internals_used_in_own_file,
+    drop_path_loaded,
     drop_reference_assembly_api,
+    named_by_path,
 )
 from .pascal_name_uses import drop_pascal_name_uses
-from .passes.unreachable_files import UnreachableFilePass
+from .passes.unreachable_files import UnreachableFilePass, unreached_folders
 from .passes.unused_exports import UnusedExportPass
 from .passes.unused_internals import UnusedInternalPass
 from .passes.unused_methods import UnusedMethodPass
 from .passes.zombie_packages import ZombiePackagePass
 from .published_api import BuildFacts, demote_published_api
+from .python_class_hooks import withhold_hooked_classes
+from .python_module_reads import withhold_handed_on_modules
 from .risk_factors import (
     RISK_CAP_CONFIDENCE,
     Doubt,
@@ -153,11 +160,6 @@ from .token_cache import token_cache
 if TYPE_CHECKING:
     from ...build_units import BuildUnitIndex
 
-#: The unindexed scan below and the repo-wide absence check ask the same
-#: question of different file sets, so they share one identifier shape rather
-#: than each carrying a copy. See :mod:`name_occurrences`, which owns it.
-_IDENTIFIER_RE = IDENTIFIER_RE
-
 #: Read budgets for the unindexed scan. These files are skipped *because* they
 #: are large — one corpus repo ships a 104 MB generated parser — so the scan is
 #: bounded per file and in total. Tree-sitter costs ~95 MB of RSS per MB of
@@ -172,6 +174,35 @@ _UNINDEXED_SPECIFIER_RE = re.compile(rb"""["'](?:\.{1,2}/|[@~]/)*([\w@-][\w@.-]*
 
 
 logger = structlog.get_logger(__name__)
+
+
+def unread_texts(
+    repo_root: Path | None, files: Iterable[tuple[str, str]], pages_too: bool = False
+) -> Iterator[tuple[str, bytes, bool]]:
+    """``(path, text, is_template)`` of each of the skipped *files*, within the read budget.
+
+    *pages_too* also reads a page skipped as minified (one long inline
+    script line), whose script tags still load files.
+    """
+    if repo_root is None:
+        return
+    budget = _UNINDEXED_SCAN_TOTAL_BYTES
+    for rel_path, reason in files:
+        # A minified bundle is the one skipped file that must NOT be read.
+        # It is machine-packed and carries its whole dependency tree
+        # inlined, so a single 700 KB vendor bundle contributes tens of
+        # thousands of identifiers and would clamp most of the report.
+        if reason == "minified" and not (pages_too and rel_path.lower().endswith(PAGE_SUFFIXES)):
+            continue
+        if budget <= 0:
+            break
+        try:
+            with open(repo_root / rel_path, "rb") as handle:
+                blob = handle.read(min(_UNINDEXED_SCAN_PER_FILE_BYTES, budget))
+        except OSError:
+            continue
+        budget -= len(blob)
+        yield rel_path, blob, reason == TEMPLATE_REASON
 
 
 class DeadCodeAnalyzer:
@@ -195,7 +226,7 @@ class DeadCodeAnalyzer:
         # The repo's build units (``GraphBuilder.build_units``): a package
         # another unit declares a dependency on is no zombie.
         self._build_units = build_units
-        # "Now" for git-age checks; resolved from the repo on first use.
+        # "Now" for the age a finding states; resolved from the repo on first use.
         self._as_of = as_of
         # The C# resolver's project index (``GraphBuilder.dotnet_index``):
         # scopes the C# name rescue to the projects that can see a file.
@@ -225,6 +256,7 @@ class DeadCodeAnalyzer:
         # subset. Empty when a caller has no source access, which is what makes
         # that check skip rather than guess.
         self._source_map: dict[str, bytes] = source_map or {}
+        self.mentions = Mentions(self._source_map | self._take_cython_texts())
         # Three prepasses below each scan every indexed file for text markers.
         # ``source_map`` is ingestion's ``{repo_relative_path: raw bytes}`` for
         # the same file set, so passing it turns three full-repo disk passes
@@ -381,7 +413,7 @@ class DeadCodeAnalyzer:
         cache_dir = Path(self._repo_root) / ".repowise" if self._repo_root is not None else None
         with token_cache(cache_dir):
             findings = self._run_passes(cfg, dynamic_patterns, whitelist, on_step)
-            findings = self._settle(findings)
+            findings = self._settle(findings, whitelist)
             # After the settling, which reads names for the other kinds: this pass
             # searches them itself, member by member.
             if cfg.get("detect_unused_methods", True):
@@ -406,9 +438,13 @@ class DeadCodeAnalyzer:
         on_step: Any | None,
     ) -> list[DeadCodeFindingData]:
         """Run each enabled detection pass in order, reporting each stage to *on_step*."""
+        files = UnreachableFilePass(self)
+        unreachable: list[tuple[str, dict]] = []
+        if cfg.get("detect_unreachable_files", True):
+            unreachable = files.candidates(whitelist)
+            if on_step:
+                on_step("unreachable_files")
         passes: tuple[tuple[str, str, Callable[[], list[DeadCodeFindingData]]], ...] = (
-            ("detect_unreachable_files", "unreachable_files",
-             lambda: self._detect_unreachable_files(whitelist)),
             ("detect_unused_exports", "unused_exports",
              lambda: self._detect_unused_exports(dynamic_patterns, whitelist)),
             ("detect_unused_internals", "unused_internals",
@@ -422,9 +458,23 @@ class DeadCodeAnalyzer:
                 findings.extend(run())
                 if on_step:
                     on_step(stage)
-        return findings
+        # Scored last: the first question about a written name answers them all.
+        self._expect_mentions(findings)
+        return files.findings(unreachable) + findings
 
-    def _settle(self, findings: list[DeadCodeFindingData]) -> list[DeadCodeFindingData]:
+    def _expect_mentions(self, findings: list[DeadCodeFindingData]) -> None:
+        """Announce the names and paths the settle steps ask about *findings*."""
+        for finding in findings:
+            path, name = finding.file_path, finding.symbol_name or ""
+            tokens = {searchable_token(name), searchable_token(name, path=path)}
+            if is_preprocessed(path):
+                declared = declared_names(finding, self._source_map.get(path, b""))
+                tokens.update(map(searchable_token, declared))
+            self.mentions.expect(tokens, [path] if finding.kind is DeadCodeKind.UNUSED_EXPORT else [])
+
+    def _settle(
+        self, findings: list[DeadCodeFindingData], whitelist: set[str]
+    ) -> list[DeadCodeFindingData]:
         """Drop, demote and clamp the pass findings on evidence the graph does not carry."""
         # First: an Apex name written in any case, a C# type another file in
         # its scope names, and a C/C++ name written outside its declaration are
@@ -434,17 +484,18 @@ class DeadCodeAnalyzer:
         findings = drop_reflections_findings(findings, self.graph, self._source_map)
         findings = drop_preprocessed_named_elsewhere(
             findings,
-            self._source_map,
+            self.mentions,
             self._preprocessed_declaration_sites(),
             self._unindexed_identifier_tokens().keys(),
         )
+        doubt_macro_built_names(findings, self._source_map)
         # Same for Go, scoped to the package and to importers naming it.
-        findings = drop_go_package_uses(findings, self._source_map, self.graph)
+        findings = drop_go_package_uses(findings, self.mentions, self.graph)
         # And Pascal, scoped to the unit and the units that ``uses`` it.
         findings = drop_pascal_name_uses(findings, self._source_map, self.graph)
         # And a script a page loads by URL, or a class a document includes.
         findings = drop_text_loaded(
-            findings, self._source_map, lambda: self._unread_texts(pages_too=True), self._repo_root
+            findings, self.mentions, lambda: self._unread_texts(pages_too=True), self._repo_root
         )
         # Before the confidence filter, not after: a finding an unread importer
         # could explain must be able to fall *below* min_confidence and drop
@@ -456,25 +507,39 @@ class DeadCodeAnalyzer:
         findings = clamp_template_scripts(findings, templates, self.graph, self._source_map)
         # Before the name search: an ``expect``'s own ``actual`` files write its
         # name, which that search would read as a use elsewhere.
-        findings = settle_platform_declarations(findings, self._source_map)
+        findings = settle_platform_declarations(findings, self.mentions)
         # Same position and reason, asking the wider question: did we look
         # anywhere except the import graph.
-        findings = drop_bare_name_uses(findings, self._source_map)
+        findings = drop_bare_name_uses(findings, self.mentions)
         # Before the clamp, which would otherwise read a same-file use as
         # "named elsewhere" and leave the row in the default view.
         findings = demote_exports_used_in_own_code(findings, self._source_map)
-        findings = clamp_unverified_absence(findings, self._source_map)
+        findings = clamp_unverified_absence(findings, self.mentions)
         findings = drop_internals_used_in_own_file(findings, self._source_map)
-        findings = clamp_path_mentions(findings, self._source_map)
+        findings = drop_path_loaded(findings, self.mentions)
         findings = drop_program_entries(
             findings, self._source_map, self._public_top_level_names(findings), self._repo_root
         )
         type_names = self._public_top_level_names(findings, kinds=_TYPE_DECLARATION_KINDS)
-        findings = drop_reference_assembly_api(findings, self._source_map, type_names)
-        findings = clamp_named_types(findings, self._source_map, type_names)
+        findings = drop_reference_assembly_api(findings, self.mentions, type_names)
+        findings = clamp_named_types(findings, self.mentions, type_names)
         findings = drop_named_modules(findings, self._source_map, self._dynamic_import_files)
         findings = clamp_entry_shaped(
             findings, self._source_map, self._public_top_level_names(findings)
+        )
+
+        # After the last drop: a file proven used vouches for its folder and is in no doubt.
+        doubt_files(findings, Doubt.NAMED_BY_PATH, named_by_path(findings, self.mentions))
+        exempt = ReachabilityRescues(repo_root=self._repo_root, whitelist=whitelist)
+        folders = unreached_folders(findings, self.graph, exempt)
+        doubt_files(findings, Doubt.FOLDER_UNREACHED, folders)
+        doubt_uncompiled(findings, self._build_units)
+        findings = doubt_marked(
+            findings,
+            self.graph,
+            self._repo_root,
+            self._source_map,
+            looked_for=self._csharp_discovered_classes().attributes,
         )
 
         findings = demote_published_api(
@@ -484,14 +549,9 @@ class DeadCodeAnalyzer:
         )
 
         findings = mark_load_time_calls(findings, self._source_map, self._repo_root)
-        return apply_deletion_gate(
-            findings,
-            self.graph,
-            self._repo_root,
-            self._open,
-            self._source_map,
-            looked_for=self._csharp_discovered_classes().attributes,
-        )
+        findings = apply_deletion_gate(findings, self.graph, self._repo_root, self._open)
+        findings = withhold_handed_on_modules(findings, self.graph, self._parsed_files, self._source_map)
+        return withhold_hooked_classes(findings, self._parsed_files, self._source_map)
 
     def _detect_zombie_packages(self, whitelist: set[str]) -> list[DeadCodeFindingData]:
         """Detect monorepo packages with no incoming inter_package edges."""
@@ -562,13 +622,6 @@ class DeadCodeAnalyzer:
     # Detection methods
     # ------------------------------------------------------------------
 
-    def _detect_unreachable_files(
-        self,
-        whitelist: set[str],
-    ) -> list[DeadCodeFindingData]:
-        """Detect files nothing can reach that are not tests, fixtures, or config."""
-        return UnreachableFilePass(self).run(whitelist)
-
     def _detect_unused_internals(
         self,
         dynamic_patterns: tuple[str, ...],
@@ -622,12 +675,9 @@ class DeadCodeAnalyzer:
         tokens: dict[str, str] = {}
         unread = {path for path, _ in self._unindexed_source_files}
         for rel_path, blob, is_template in self._unread_texts():
-            # ``finditer`` rather than ``findall``: the latter materialises
-            # every match at once, roughly 500k bytes objects for a 4 MB blob.
-            file_tokens = {m.group().decode("ascii", "ignore") for m in _IDENTIFIER_RE.finditer(blob)}
-            if is_template:
-                # A script's name may hold ``$``, which the plain shape splits.
-                file_tokens |= {m.decode("ascii") for m in JS_IDENTIFIER_RE.findall(blob)}
+            # A template's script may write a name with ``$``, which the plain shape splits.
+            found = split_words(blob, is_js=is_template)
+            file_tokens = {name.decode("ascii") for name in found.names | found.parts}
             tokens.update(dict.fromkeys(file_tokens - tokens.keys(), rel_path))
             self._unindexed_specifiers.update(
                 _module_key(m.group(1).decode("utf-8", "ignore"))
@@ -642,31 +692,25 @@ class DeadCodeAnalyzer:
         self._unindexed_tokens = tokens
         return self._unindexed_tokens
 
-    def _unread_texts(self, pages_too: bool = False) -> Iterator[tuple[str, bytes, bool]]:
-        """``(path, text, is_template)`` of each skipped file, within the read budget.
+    def _take_cython_texts(self) -> dict[str, bytes]:
+        """The unindexed Cython files, taken over as texts that write names like indexed code.
 
-        *pages_too* also reads a page skipped as minified (one long inline
-        script line), whose script tags still load files.
+        Cython uses a Python module by import and a C header by path, so what it
+        writes speaks for whole files too, not for symbols alone. They have a read
+        budget of their own. Without the other sources nothing is searched, and
+        they stay with the unread files.
         """
-        if self._repo_root is None:
-            return
-        budget = _UNINDEXED_SCAN_TOTAL_BYTES
-        for rel_path, reason in self._unindexed_source_files:
-            # A minified bundle is the one skipped file that must NOT be read.
-            # It is machine-packed and carries its whole dependency tree
-            # inlined, so a single 700 KB vendor bundle contributes tens of
-            # thousands of identifiers and would clamp most of the report.
-            if reason == "minified" and not (pages_too and rel_path.lower().endswith(PAGE_SUFFIXES)):
-                continue
-            if budget <= 0:
-                break
-            try:
-                with open(self._repo_root / rel_path, "rb") as handle:
-                    blob = handle.read(min(_UNINDEXED_SCAN_PER_FILE_BYTES, budget))
-            except OSError:
-                continue
-            budget -= len(blob)
-            yield rel_path, blob, reason == TEMPLATE_REASON
+        everything = self._unindexed_source_files
+        cython = [f for f in everything if f[0].lower().endswith(tuple(CYTHON_EXTENSIONS))]
+        if not cython or not self._source_map:
+            return {}
+        self._unindexed_source_files = cython
+        texts = {path: blob for path, blob, _ in self._unread_texts()}
+        self._unindexed_source_files = [f for f in everything if f[0] not in texts]
+        return texts
+
+    def _unread_texts(self, pages_too: bool = False) -> Iterator[tuple[str, bytes, bool]]:
+        return unread_texts(self._repo_root, self._unindexed_source_files, pages_too)
 
     def _clamp_for_unindexed_importers(
         self, findings: list[DeadCodeFindingData]

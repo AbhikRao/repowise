@@ -17,6 +17,9 @@ A script whose name is computed (``js/${key}.js``) loads the files of that
 folder whose name another file writes, which is where the key comes from. A
 script nothing names stays reported.
 
+A script that computes the path of a module it requires loads each file the path
+can mean (:mod:`.computed_requires`), whole, as its exports are read from a variable.
+
 An export of a loaded script is used when a page loading it writes its name.
 Documentation includes a whole class file, so all of it is used.
 """
@@ -24,7 +27,7 @@ Documentation includes a whole class file, so all of it is used.
 from __future__ import annotations
 
 import posixpath
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 from pathlib import Path, PurePosixPath
 
 from ...ingestion.languages.text_loads import (
@@ -37,8 +40,9 @@ from ...ingestion.languages.text_loads import (
     page_loads,
     strip_comments,
 )
+from .computed_requires import files_loaded_by_computed_path
+from .mentions import JS_IDENTIFIER_RE, Mentions
 from .models import DeadCodeFindingData, DeadCodeKind
-from .name_occurrences import JS_IDENTIFIER_RE, occurrence_files
 from .risk_factors import BROWSER_SCRIPT_SUFFIXES
 
 #: Markup no grammar reads that names the scripts an application serves.
@@ -49,7 +53,7 @@ _JUDGED_KINDS = (DeadCodeKind.UNREACHABLE_FILE, DeadCodeKind.UNUSED_EXPORT)
 
 def drop_text_loaded(
     findings: list[DeadCodeFindingData],
-    source_map: Mapping[str, bytes],
+    mentions: Mentions,
     unread: Callable[[], Iterable[tuple[str, bytes, bool]]],
     repo_root: Path | None = None,
 ) -> list[DeadCodeFindingData]:
@@ -59,11 +63,13 @@ def drop_text_loaded(
     not parse.
     """
     judged = {f.file_path for f in findings if f.kind in _JUDGED_KINDS}
+    source_map = mentions.source_map
     if not judged or not source_map:
         return findings
-    index = _PathIndex(source_map, judged, repo_root)
+    index = _PathIndex(mentions, judged, repo_root)
     unread_texts = list(unread())
     whole = _wholly_loaded(index, source_map, unread_texts)
+    whole |= files_loaded_by_computed_path(judged, source_map)
     pages = _pages_loading(index, judged, source_map, unread_texts)
     if not whole and not pages:
         return findings
@@ -100,6 +106,32 @@ def _wholly_loaded(
     return found
 
 
+def _page_texts(
+    source_map: Mapping[str, bytes], unread_texts: Iterable[tuple[str, bytes, bool]]
+) -> Iterator[tuple[str, bytes]]:
+    """Each page, template and markup file a script can be loaded from, with its text."""
+    yield from ((p, t) for p, t in source_map.items() if p.lower().endswith(PAGE_SUFFIXES))
+    for path, text, is_template in unread_texts:
+        if is_template or path.lower().endswith(_UNREAD_MARKUP_SUFFIXES + PAGE_SUFFIXES):
+            yield path, text
+
+
+def computed_script_named(
+    names: Collection[bytes],
+    source_map: Mapping[str, bytes],
+    unread_texts: Iterable[tuple[str, bytes, bool]],
+) -> bool:
+    """Whether a page loads a script by a computed name and one of *names* is that name."""
+    loads = {
+        load for _, text in _page_texts(source_map, unread_texts) for load in page_loads(text).computed
+    }
+    if not loads:
+        return False
+    scripts = [path for path in source_map if path.lower().endswith(BROWSER_SCRIPT_SUFFIXES)]
+    keys = (_computed_key(path, load) for load in loads for path in scripts)
+    return any(key is not None and key.encode() in names for key in keys)
+
+
 def _pages_loading(
     index: _PathIndex,
     judged: set[str],
@@ -110,14 +142,8 @@ def _pages_loading(
     scripts = {p for p in judged if p.lower().endswith(BROWSER_SCRIPT_SUFFIXES)}
     if not scripts:
         return {}
-    texts = [(p, t) for p, t in source_map.items() if p.lower().endswith(PAGE_SUFFIXES)]
-    texts += [
-        (path, text)
-        for path, text, is_template in unread_texts
-        if is_template or path.lower().endswith(_UNREAD_MARKUP_SUFFIXES + PAGE_SUFFIXES)
-    ]
     pages: dict[str, list[bytes]] = {}
-    for path, text in texts:
+    for path, text in _page_texts(source_map, unread_texts):
         for script in index.loaded_by(path, page_loads(text)) & scripts:
             pages.setdefault(script, []).append(strip_comments(text))
     return pages
@@ -131,15 +157,16 @@ class _PathIndex:
     """The indexed files a written path can mean, when one of them is judged."""
 
     def __init__(
-        self, source_map: Mapping[str, bytes], judged: set[str], repo_root: Path | None = None
+        self, mentions: Mentions, judged: set[str], repo_root: Path | None = None
     ) -> None:
-        self._source_map = source_map
+        self._mentions = mentions
+        self._source_map = mentions.source_map
         self._repo_root = repo_root
         names = {posixpath.basename(p) for p in judged}
         stems = {PurePosixPath(p).stem for p in judged}
         self._by_name: dict[str, list[str]] = {}
         self._by_stem: dict[str, list[str]] = {}
-        for path in source_map:
+        for path in self._source_map:
             pure = PurePosixPath(path)
             if pure.name in names:
                 self._by_name.setdefault(pure.name, []).append(path)
@@ -206,18 +233,7 @@ class _PathIndex:
         copy elsewhere never stands in for a dead one here.
         """
 
-        def key(path: str) -> str | None:
-            folder, name = posixpath.split(path)
-            if not (
-                len(name) > len(load.prefix) + len(load.suffix)
-                and name.startswith(load.prefix)
-                and name.endswith(load.suffix)
-                and _is_dir_tail(folder, load.folder)
-            ):
-                return None
-            return name[len(load.prefix) : len(name) - len(load.suffix)]
-
-        keyed = {p: k for p in self._source_map if (k := key(p)) is not None}
+        keyed = {p: k for p in self._source_map if (k := _computed_key(p, load)) is not None}
         named = self._named_keys(keyed)
         hits = [p for p, k in keyed.items() if k in named.get(p, ())]
         return [p for p in _nearest(hits, loader) if p in self._judged]
@@ -225,7 +241,7 @@ class _PathIndex:
     def _named_keys(self, keyed: dict[str, str]) -> dict[str, set[str]]:
         """For each path, its key when a file other than itself writes that key."""
         wanted = {k.encode() for k in keyed.values() if k}
-        writers = occurrence_files(self._source_map, wanted)
+        writers = self._mentions.writers(wanted)
         out: dict[str, set[str]] = {}
         for path, k in keyed.items():
             if k and set(writers.get(k.encode(), ())) - {path}:
@@ -240,6 +256,19 @@ class _PathIndex:
             for p in self._by_stem.get(stem, ())
             if _is_dir_tail(posixpath.dirname(p), folder) or (not folder and _in_default_package(p))
         ]
+
+
+def _computed_key(path: str, load: ComputedLoad) -> str | None:
+    """The computed part of *path*'s name when *load* can mean it."""
+    folder, name = posixpath.split(path)
+    if not (
+        len(name) > len(load.prefix) + len(load.suffix)
+        and name.startswith(load.prefix)
+        and name.endswith(load.suffix)
+        and _is_dir_tail(folder, load.folder)
+    ):
+        return None
+    return name[len(load.prefix) : len(name) - len(load.suffix)]
 
 
 def _in_default_package(path: str) -> bool:

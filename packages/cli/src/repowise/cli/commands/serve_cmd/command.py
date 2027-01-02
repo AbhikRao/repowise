@@ -169,6 +169,10 @@ def _run_api(
     if lock_path:
         _lock._write_serve_lock(lock_path, host=host, port=port, ui_port=ui_port)
 
+    if workers > 1:
+        from repowise.core.programs import spawn_context
+
+        spawn_context()  # uvicorn starts its workers through multiprocessing
     replaced = _stop_like_ctrl_c()
     try:
         uvicorn.run(
@@ -269,7 +273,7 @@ def serve_command(
     frontend_proc: subprocess.Popen | None = None
     if not no_ui:
         ui_host = _ui_host(host)
-        ui_port = _ports._find_free_port(ui_host, ui_port, "web UI")
+        ui_port = _ports._find_free_port(ui_host, ui_port, "web UI", exclude=port)
         frontend_proc = _frontend._launch_web_ui(ui_host, port, ui_port, refresh_ui=refresh_ui)
     _maybe_open_browser(frontend_proc, ui_port, no_open=no_open)
 

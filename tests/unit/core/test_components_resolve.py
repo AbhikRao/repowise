@@ -282,6 +282,7 @@ def test_rollup_folds_existing_per_file_facts():
         git_rows=git_rows,
         health_rows=health_rows,
         dead_rows=dead_rows,
+        dead_need_a_look=["c.py", "c.py", "elsewhere.py"],
         dead_code_ran=True,
     )
 
@@ -310,6 +311,7 @@ def test_rollup_folds_existing_per_file_facts():
     }
     dead = facts["dead_code"]
     assert (dead["findings"], dead["files_with_findings"], dead["lines"]) == (2, 1, 25)
+    assert dead["need_a_look"] == 2  # so a component with nothing listed is no all-clear
     assert dead["share_of_nloc"] == 0.05  # 25 / 500 production NLOC
     assert all("basis" in figure for figure in facts.values() if isinstance(figure, dict))
     assert "Ann" not in json.dumps(facts) and "ann@" not in json.dumps(facts)
@@ -361,6 +363,7 @@ def test_dead_code_that_never_ran_is_unavailable_not_zero():
         dead_rows=[], dead_code_ran=True,
     )
     assert (ran["dead_code"]["findings"], ran["dead_code"]["basis"]) == (0, "inferred")
+    assert "need_a_look" not in ran["dead_code"]
 
 
 def test_gated_languages_are_left_out_of_health_and_dead_code(monkeypatch):
@@ -398,6 +401,39 @@ def test_only_gated_files_make_health_and_dead_code_unavailable(monkeypatch):
     )
     assert facts["health"]["basis"] == "unavailable" and facts["health"]["gated_files"] == 2
     assert facts["dead_code"]["basis"] == "unavailable" and facts["dead_code"]["gated_files"] == 2
+
+
+def test_test_reach_counts_production_code_only():
+    row = {"nloc": 10, "has_test_file": False}
+    health_rows = {
+        "a.py": {**row, "has_test_file": True, "code_origin": "production"},
+        "b.py": {**row, "code_origin": "production"},
+        "lib/jquery.js": {**row, "code_origin": "vendored"},
+        "tools/gen.py": {**row, "has_test_file": True, "code_origin": "tooling"},
+        "schema.sql": {**row, "code_origin": "production"},
+    }
+
+    def reach(files: list[str], tests: set[str] = frozenset()) -> dict:
+        return rollup_component(
+            files, test_files=set(tests), git_rows={}, health_rows=health_rows,
+            dead_rows=[], dead_code_ran=True,
+        )["test_reach"]  # fmt: skip
+
+    whole = reach(list(health_rows))
+    assert (whole["reached_files"], whole["production_files"]) == (1, 2)
+    for files, tests in ((["lib/jquery.js", "schema.sql"], set()), (["t.py"], {"t.py"})):
+        assert reach(files, tests)["reason"] == "no production code file in this component"
+    for files in (["new.py"], ["schema.sql", "new.py"]):
+        assert "has not recorded" in reach(files)["reason"]
+
+
+def test_a_component_of_documents_is_not_said_to_have_no_history():
+    facts = rollup_component(
+        ["notes.sql"], test_files=set(), git_rows={}, health_rows={},
+        dead_rows=[], dead_code_ran=True,
+    )  # fmt: skip
+    for figure in ("hotspots", "bus_factor"):
+        assert facts[figure]["reason"].startswith("no source file here")
 
 
 def test_files_no_pass_judges_are_left_out_of_dead_code_not_counted_as_zero():

@@ -166,7 +166,7 @@ describe("DeadCodeView", () => {
 
     // The lede's figure, then the safe pile's own sentence.
     expect(await screen.findByText("Propose cleanup")).toBeInTheDocument();
-    expect(screen.getByText(/with no runtime-load risk/)).toBeInTheDocument();
+    expect(screen.getByText(/We found no use of them/)).toBeInTheDocument();
     // The safe slice (not the unsafe bootstrap file) drives the pile preview.
     expect(screen.getAllByText(/legacy\.ts/).length).toBeGreaterThan(0);
   });
@@ -322,7 +322,7 @@ describe("DeadCodeView", () => {
       ),
     });
     renderView(<DeadCodeView adapter={adapter} />);
-    await screen.findByText(/with no runtime-load risk/);
+    await screen.findByText(/We found no use of them/);
 
     const listCallsBefore = (adapter.listFindings as ReturnType<typeof vi.fn>).mock.calls.length;
     fireEvent.click(await screen.findByRole("button", { name: "Re-analyze" }));
@@ -376,6 +376,36 @@ describe("DeadCodeView", () => {
     expect(String(toastError.mock.calls[0]?.[0])).toMatch(/Another job is already running/);
   });
 
+  it("lists the symbols of a dead file once its row is answered", async () => {
+    const file: DeadCodeFinding = {
+      ...FINDINGS[0]!,
+      kind: "unreachable_file",
+      symbol_name: null,
+      safe_to_delete: false,
+    };
+    const inside: DeadCodeFinding = {
+      ...file,
+      id: "inside",
+      kind: "unused_export",
+      symbol_name: "helper",
+    };
+    // The server lists a dead file's symbols only while the file's row is open.
+    let open = [file];
+    const adapter = makeAdapter({
+      listFindings: vi.fn(async () => open),
+      patchFinding: vi.fn(async (_id, patch) => {
+        open = [inside];
+        return { ...file, status: patch.status };
+      }),
+    });
+    renderView(<DeadCodeView adapter={adapter} />);
+
+    fireEvent.click(await findRowButton(`Resolve ${file.file_path}`));
+    fireEvent.click(await screen.findByRole("button", { name: "Resolve" }));
+
+    expect((await screen.findAllByText("helper")).length).toBeGreaterThan(0);
+  });
+
   it("undo puts the row back on screen, not just in the database", async () => {
     const adapter = makeAdapter();
     renderView(<DeadCodeView adapter={adapter} />);
@@ -413,7 +443,7 @@ describe("DeadCodeView", () => {
     expect(clean.closest("[data-tone]")).toHaveAttribute("data-tone", "positive");
     expect(screen.getByText("0")).toBeInTheDocument();
     expect(screen.queryByText("All findings")).not.toBeInTheDocument();
-    expect(screen.queryByText("Safe to delete")).not.toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: "Safe to delete" })).not.toBeInTheDocument();
   });
 
   it("reviews past findings from the clean state", async () => {
@@ -483,6 +513,111 @@ describe("DeadCodeView", () => {
     await waitFor(() =>
       expect(listFindings).toHaveBeenCalledWith(
         expect.objectContaining({ status: "false_positive" }),
+      ),
+    );
+  });
+});
+
+describe("DeadCodeView less certain findings", () => {
+  const DOUBT: DeadCodeFinding = {
+    ...FINDINGS[0]!,
+    id: "f4",
+    file_path: "src/app/plugin.ts",
+    symbol_name: "calledByName",
+    confidence: 0.4,
+    safe_to_delete: false,
+  };
+  /** The default list, or the tier it leaves out. */
+  const fetches = (listed: DeadCodeFinding[]) =>
+    vi.fn(async (opts?: { tier?: "low" }) => (opts?.tier === "low" ? [DOUBT] : listed));
+
+  it("counts them in one quiet line that opens and closes the rest", async () => {
+    const adapter = makeAdapter({
+      getSummary: vi.fn(async () => ({ ...SUMMARY, need_a_look: 1 })),
+      listFindings: fetches(FINDINGS),
+    });
+    renderView(<DeadCodeView adapter={adapter} />);
+
+    expect(await screen.findByText("1 more, less certain, is for review.")).toBeVisible();
+    await screen.findByRole("table", FINDINGS_TABLE);
+    expect(screen.queryByText("calledByName")).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Show them" }));
+    expect((await screen.findAllByText("calledByName")).length).toBeGreaterThan(0);
+
+    fireEvent.click(screen.getByRole("button", { name: "Hide them" }));
+    await waitFor(() => expect(screen.queryByText("calledByName")).not.toBeInTheDocument());
+  });
+
+  it("never reads as clean while less certain findings wait", async () => {
+    const adapter = makeAdapter({
+      getSummary: vi.fn(async () => ({ ...CLEAN, need_a_look: 1 })),
+      listFindings: fetches([]),
+    });
+    renderView(<DeadCodeView adapter={adapter} />);
+
+    expect(await screen.findByText("Nothing sure enough to list")).toBeInTheDocument();
+    expect(screen.queryByText("No dead code found")).not.toBeInTheDocument();
+    expect(screen.queryByText("No open findings remain.")).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Show them" }));
+    expect((await screen.findAllByText("calledByName")).length).toBeGreaterThan(0);
+  });
+
+  it("keeps the way to them after every listed finding is resolved", async () => {
+    const adapter = makeAdapter({
+      getSummary: vi.fn(async () => ({ ...SUMMARY, need_a_look: 1 })),
+      listFindings: fetches([FINDINGS[0]!]),
+      patchFinding: vi.fn(async (_id, patch) => ({ ...FINDINGS[0]!, status: patch.status })),
+    });
+    renderView(<DeadCodeView adapter={adapter} />);
+
+    fireEvent.click(await findRowButton(`Resolve ${FINDINGS[0]!.file_path}`));
+    fireEvent.click(await screen.findByRole("button", { name: "Resolve" }));
+
+    expect(
+      await screen.findByText("Every listed finding is resolved or set aside"),
+    ).toBeInTheDocument();
+    expect(screen.getByText(/^1 more, less certain, is for review\. /)).toBeVisible();
+    fireEvent.click(await screen.findByRole("button", { name: "Show them" }));
+    expect((await screen.findAllByText("calledByName")).length).toBeGreaterThan(0);
+  });
+
+  it("does not put a reopened doubtful finding on the default list", async () => {
+    const adapter = makeAdapter({
+      getSummary: vi.fn(async () => ({ ...SUMMARY, need_a_look: 1 })),
+      listFindings: vi.fn(async (opts?: { status?: string }) =>
+        opts?.status === "resolved" ? [{ ...DOUBT, status: "resolved" as const }] : FINDINGS,
+      ),
+      patchFinding: vi.fn(async (_id, patch) => ({ ...DOUBT, status: patch.status })),
+    });
+    renderView(<DeadCodeView adapter={adapter} />);
+
+    fireEvent.click(await screen.findByRole("radio", { name: "Resolved" }));
+    fireEvent.click(await findRowButton("Reopen src/app/plugin.ts"));
+    fireEvent.click(await screen.findByRole("button", { name: "Reopen" }));
+    await waitFor(() => expect(adapter.patchFinding).toHaveBeenCalled());
+    // The page is hidden from roles until the dialog has closed.
+    fireEvent.click(await screen.findByRole("radio", { name: "Open" }));
+    await screen.findByRole("table", FINDINGS_TABLE);
+    expect(screen.queryByText("calledByName")).not.toBeInTheDocument();
+  });
+
+  it("says nothing for a host that does not report them", async () => {
+    renderView(<DeadCodeView adapter={makeAdapter()} />);
+
+    await screen.findByRole("table", FINDINGS_TABLE);
+    expect(screen.queryByText(/less certain/)).not.toBeInTheDocument();
+  });
+
+  it("keeps a triaged finding of any stored confidence reviewable", async () => {
+    const listFindings = vi.fn(async () => FINDINGS);
+    renderView(<DeadCodeView adapter={makeAdapter({ listFindings })} />);
+
+    fireEvent.click(await screen.findByRole("radio", { name: "Acknowledged" }));
+    await waitFor(() =>
+      expect(listFindings).toHaveBeenCalledWith(
+        expect.objectContaining({ status: "acknowledged", min_confidence: 0.4 }),
       ),
     );
   });

@@ -39,6 +39,7 @@ from repowise.core.ingestion.resolution_basis import GUESS_PHRASE, is_guess
 from repowise.core.ingestion.symbol_identity import file_of_symbol, id_segment_name
 from repowise.core.persistence.batches import chunked
 from repowise.core.persistence.models import GraphEdge, GraphNode, Repository, WikiSymbol
+from repowise.core.private_paths import NOT_SEARCHED, is_private_path
 from repowise.core.pyparse import parse_python
 from repowise.core.support_paths import DOC_EXTENSIONS, classification_token
 from repowise.server._test_flags import FileTestFlags, file_test_flags
@@ -60,6 +61,7 @@ from repowise.server.mcp_server._meta import (
     read_live_head,
     uncommitted_targets,
 )
+from repowise.server.mcp_server._search_scope import searched
 from repowise.server.mcp_server._verify import _MIN_GATE_NAME_LEN, name_at_line, relocate_symbol
 
 MAX_SITES = 200
@@ -2029,6 +2031,8 @@ def _unscanned_reasons(
     output): nobody edits them by hand, so they hold no site to change. A file
     defining its own symbol of the name is left out too, except a
     same-family file naming a member, which may still call the target's.
+    A file outside the running search's scope is left out as well: the
+    lines are complete for the scope, not for the repository.
     """
     member = node.kind in _MEMBER_KINDS or node.node_id.count("::") > 1
     exts = REGISTRY.extensions_for(_language_family(language)) if member else ()
@@ -2036,7 +2040,7 @@ def _unscanned_reasons(
         return ["member: calls through untyped receivers are not scanned"]
     if held is None:
         return []
-    candidates = [rel for rel in sorted(held - scanned) if _may_hold_a_site(rel)]
+    candidates = [rel for rel in sorted(held - scanned) if _may_hold_a_site(rel) and searched(rel)]
     member_hit, others, more = _unscanned_hits(root, node, candidates, exts if member else None)
     return _unscanned_phrases(member_hit, others, more)
 
@@ -2186,6 +2190,7 @@ async def _edit_set(
     # Committed since the index or edited since: either way the graph's lines
     # predate the file, so it is read like an uncommitted edit.
     unseen = sorted(set(unseen) | set(filter_path_list(committed, spec)))
+    unseen = [f for f in unseen if not is_private_path(f)]
     dirty = frozenset(unseen)
 
     language = await _node_language(session, repo_id, node)
@@ -2368,6 +2373,7 @@ async def edit_set_block(
         _report_left(collector, node.node_id, "references.files", rest)
     out: dict[str, Any] = {
         "complete": not reasons,
+        "not_searched": NOT_SEARCHED,
         "sites_total": sum(len(n) for kinds in by_file.values() for n in kinds.values()),
     }
     if cut:
