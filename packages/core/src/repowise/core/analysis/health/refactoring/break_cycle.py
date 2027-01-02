@@ -57,6 +57,9 @@ _DOC_IMPORT_SUFFIXES = (".java", ".kt", ".kts")
 # A string is matched first, so a ``//`` inside one does not start a comment.
 _STRING_OR_COMMENT = re.compile(r'''("(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*')|//[^\n]*|/\*.*?\*/''', re.S)
 
+#: The weight of a link only a comment reads; no other link weighs nothing.
+_DOC_ONLY = (False, 0)
+
 #: The kind of plan made from the repository's import cycles.
 CYCLE_PLANS = "break_cycle"
 
@@ -194,6 +197,23 @@ def _doc_only(
     return not any(re.search(rf"\b{re.escape(n)}\b", body) for n in names)
 
 
+def _weights(
+    ctx: RefactoringContext, edges: list[tuple[str, str]]
+) -> dict[tuple[str, str], tuple[bool, int]]:
+    """What each link that may be cut costs: the names it imports, a whole module
+    coming last. A link that carries inheritance may not be cut and has no weight."""
+    weights = {}
+    for u, v in edges:
+        if _inherits(ctx.graph, u, v):
+            continue
+        if _doc_only(ctx.graph, u, v, ctx.read_lines):
+            weights[(u, v)] = _DOC_ONLY
+        else:
+            names = _names(ctx.graph, u, v)
+            weights[(u, v)] = (not names, len(names))
+    return weights
+
+
 def _lightest_cuts(
     members: tuple[str, ...],
     edges: list[tuple[str, str]],
@@ -256,24 +276,12 @@ class BreakCycleDetector(RefactoringDetector):
         edges = cycle_edges(ctx.graph, members)
         if not edges:
             return []
-        # What each link that may be cut costs: the names it imports, a whole
-        # module coming last, and nothing for a link only a comment reads.
-        weights: dict[tuple[str, str], tuple[bool, int]] = {}
-        documented = False
-        for u, v in edges:
-            if _inherits(ctx.graph, u, v):
-                continue
-            if _doc_only(ctx.graph, u, v, ctx.read_lines):
-                weights[(u, v)] = (False, 0)
-                documented = True
-            else:
-                names = _names(ctx.graph, u, v)
-                weights[(u, v)] = (not names, len(names))
+        weights = _weights(ctx, edges)
         lightest = _lightest_cuts(members, edges, weights)
         cut = lightest[:1]
         if not cut:
             cut = _greedy_mfas(members, edges)
-            if documented or any(e not in weights for e in cut):
+            if _DOC_ONLY in weights.values() or any(e not in weights for e in cut):
                 cut = _cut_around(members, edges, weights)
         if not cut or len(cut) > _MAX_CUT_EDGES:
             return []
