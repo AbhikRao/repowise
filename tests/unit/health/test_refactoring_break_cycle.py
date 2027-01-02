@@ -414,3 +414,14 @@ def test_a_loop_of_inheritance_alone_gets_no_plan():
         g.add_edge(f"{path}::T", f"{other}::T", edge_type="implements")
 
     assert _detect(g, "a/A.java") == []
+
+
+def test_two_loops_are_cut_around_the_link_one_inherits_through():
+    a, b, c = "a/A.java", "b/B.java", "c/C.java"
+    g = _named_graph({(a, b): ["B"], (b, a): ["A"], (a, c): ["C", "D"], (c, a): ["A"]})
+    g.add_edge(f"{b}::B", f"{a}::A", edge_type="extends")
+
+    [suggestion] = _detect(g, a)
+
+    # Without the rule the cut is b -> a and c -> a.
+    assert [(e["from"], e["to"]) for e in suggestion.plan["cut_edges"]] == [(a, b), (c, a)]
